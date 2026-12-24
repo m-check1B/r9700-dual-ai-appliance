@@ -1,0 +1,107 @@
+From 2b561ec9a21ee92fe55466d9b833f696b8b84d45 Mon Sep 17 00:00:00 2001
+From: Matej Havlin <m-check1B@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 09:55:28 +0100
+Subject: [PATCH] hip: enable in-graph MoE cache on gfx1201 + 32 fill blocks
+
+---
+ ggml/src/ggml-cuda/internal-ops.cu | 52 ++++++++++++++++++++++++++----
+ 1 file changed, 46 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
+index 62ac0ce..d724292 100644
+--- a/ggml/src/ggml-cuda/internal-ops.cu
++++ b/ggml/src/ggml-cuda/internal-ops.cu
+@@ -61,11 +61,44 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
+ //   carry    I32 [n_layer]: fraction of a miss that each layer carries to its next assign with a share, in 1/65536
+ // the kernels read host memory at its host address and use warps of 32 lanes
+ // tests/test-moe-cache-ops.cpp has a reference of the ops on the host
+-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#if !defined(GGML_USE_MUSA)
+ #define GGML_CUDA_INTERNAL_CACHE_OPS
++#if defined(GGML_USE_HIP)
++#ifndef cudaPointerAttributes
++#define cudaPointerAttributes hipPointerAttribute_t
++#endif
++#ifndef cudaPointerGetAttributes
++#define cudaPointerGetAttributes hipPointerGetAttributes
++#endif
++#ifndef cudaMemoryTypeHost
++#define cudaMemoryTypeHost hipMemoryTypeHost
++#endif
++#ifndef cudaStreamCaptureStatus
++#define cudaStreamCaptureStatus hipStreamCaptureStatus
++#endif
++#ifndef cudaStreamCaptureStatusNone
++#define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
++#endif
++#ifndef cudaStreamIsCapturing
++#define cudaStreamIsCapturing hipStreamIsCapturing
++#endif
++#ifndef cudaStreamQuery
++#define cudaStreamQuery hipStreamQuery
++#endif
++#ifndef cudaErrorNotReady
++#define cudaErrorNotReady hipErrorNotReady
++#endif
++#ifndef CUDART_CB
++#define CUDART_CB
++#endif
++#endif
+ 
+ #define CUDA_CACHE_BLOCK_SIZE 256
++#if defined(GGML_USE_HIP)
++#define CUDA_CACHE_FILL_BLOCKS 32
++#else
+ #define CUDA_CACHE_FILL_BLOCKS 2
++#endif
+ #define CUDA_CACHE_FILL_STREAMS 3 // side streams of the copies, the one after them is for the book ops, the last one for the host calls
+ #define CUDA_CACHE_MAX_SMEM (32*1024)
+ #define CUDA_CACHE_SHARE_MAX_TOKENS 8 // tokens of an assign with a share
+@@ -204,22 +237,27 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
+             }
+         }
+     }
+-    const unsigned int m = __ballot_sync(0xffffffff, empty);
++#if defined(GGML_USE_HIP)
++    constexpr uint64_t warp_mask = 0xffffffffULL;
++#else
++    constexpr uint32_t warp_mask = 0xffffffffU;
++#endif
++    const unsigned int m = (unsigned int) __ballot_sync(warp_mask, empty);
+     if (m != 0) {
+-        return __shfl_sync(0xffffffff, s, __ffs(m) - 1, WARP_SIZE);
++        return __shfl_sync(warp_mask, s, __ffs(m) - 1, WARP_SIZE);
+     }
+     // the max score, the lower class on ties
+     int src = lane;
+ #pragma unroll
+     for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
+-        const int64_t score_o = __shfl_xor_sync(0xffffffff, score, offset, WARP_SIZE);
+-        const int     src_o   = __shfl_xor_sync(0xffffffff, src,   offset, WARP_SIZE);
++        const int64_t score_o = __shfl_xor_sync(warp_mask, score, offset, WARP_SIZE);
++        const int     src_o   = __shfl_xor_sync(warp_mask, src,   offset, WARP_SIZE);
+         if (score_o > score || (score_o == score && src_o < src)) {
+             score = score_o;
+             src   = src_o;
+         }
+     }
+-    s = __shfl_sync(0xffffffff, s, src, WARP_SIZE);
++    s = __shfl_sync(warp_mask, s, src, WARP_SIZE);
+     return score < 0 ? -1 : s;
+ }
+ 
+@@ -246,9 +284,11 @@ static __global__ void cache_assign(
+     int32_t * map = st.map + (int64_t) il*st.n_expert;
+ 
+     // the kernels between two layers evict the lists from the caches, load them in parallel before the serial updates
++#ifndef GGML_USE_HIP
+     for (int i = 32*threadIdx.x; i < 4*st.n_slots + 2*st.n_class; i += 32*blockDim.x) {
+         asm volatile("prefetch.global.L1 [%0];" :: "l"(st.key_of + i));
+     }
++#endif
+ 
+     for (int e = threadIdx.x; e < st.n_expert; e += blockDim.x) {
+         s_slot[e]  = -2;
+-- 
+2.53.0
+

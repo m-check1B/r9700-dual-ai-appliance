@@ -1,0 +1,326 @@
+From ba58b89989f6fc9d36c490ff71ad3189cb514df5 Mon Sep 17 00:00:00 2001
+From: Matej Havlin <m-check1B@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:00:53 +0100
+Subject: [PATCH 2/3] wave4: prefill GDDR6 cache sync, shared MoE Q8_1 scratch,
+ RDNA4 MoE MMVQ rpb, F16 indexer
+
+---
+ ggml/src/ggml-cuda/common-context.cuh |  9 ++-
+ ggml/src/ggml-cuda/fusion.cu          | 77 ++++++++++++++++++------
+ ggml/src/ggml-cuda/fusion.cuh         |  1 +
+ ggml/src/ggml-cuda/mmvq.cu            | 86 +++++++++++++++++----------
+ src/llama-memory-hybrid-idx.cpp       |  4 +-
+ src/llama-moe-cache.cpp               | 14 ++++-
+ 6 files changed, 133 insertions(+), 58 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index 5d581c0..f83575a 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -171,12 +171,15 @@ enum ggml_cuda_convert_param {
+ 
+ // the convert scratch of a producer, or nullptr; only the MUL of a fused RMS_NORM -> MUL has one
+ static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * producer) {
+-    if (producer->op != GGML_OP_MUL || producer->extra == nullptr) {
++    if ((producer->op != GGML_OP_MUL && producer->op != GGML_OP_MUL_MAT) || producer->extra == nullptr) {
+         return nullptr;
+     }
+     ggml_tensor * scratch = (ggml_tensor *) producer->extra;
+-    GGML_ASSERT(scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == producer && "extra of a MUL must be its convert scratch");
+-    return scratch;
++    if (scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == producer) {
++        return scratch;
++    }
++    GGML_ASSERT(producer->op != GGML_OP_MUL && "extra of a MUL must be its convert scratch");
++    return nullptr;
+ }
+ 
+ struct ggml_backend_cuda_context {
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 24d8518..54c66b1 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2757,6 +2757,20 @@ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, con
+     return scratch->data;
+ }
+ 
++ggml_tensor * ggml_cuda_convert_writable(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
++    if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1) || ggml_nrows(src1) > MMVQ_MAX_BATCH_SIZE) {
++        return nullptr;
++    }
++    const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
++    ggml_tensor * scratch = ggml_cuda_convert_scratch(producer);
++    if (scratch == nullptr || producer->op != GGML_OP_MUL_MAT || producer->type != src1->type ||
++            producer->data != src1->data || ggml_nelements(producer) != ggml_nelements(src1) ||
++            producer->ne[0] != src1->ne[0]) {
++        return nullptr;
++    }
++    return scratch;
++}
++
+ // A fused kernel at node j can write the dst of later nodes (bias, GLU, shared expert) while it reads src1.
+ // Keep the scratch alive over the nodes that depend on j, so those dsts do not overlap it.
+ static int ggml_cuda_convert_chain_end(const ggml_cgraph * cgraph, int j) {
+@@ -2789,28 +2803,46 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
+         return env == nullptr || atoi(env) != 0;
+     }();
+ 
+-    // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
++    static const bool mmid_shared_enabled = [] {
++        const char * env = getenv("GGML_CUDA_CONVERT_SCRATCH_MMID");
++        return env == nullptr || atoi(env) != 0;
++    }();
++
++    // producers: the MUL of a fused RMS_NORM -> MUL, or a MUL_MAT read by >=2 quantized MUL_MAT_ID (e.g. two-pass MoE)
+     struct producer_info {
+-        int norm; // the RMS_NORM, the MUL is norm + 1
+-        int last; // the last node that may read the converted rows, -1 if none
++        int start;        // first node needing scratch alive
++        int last;         // last node that may read the converted rows, -1 if none
++        int min_consumers;
++        int n_consumers;
++        bool is_norm_mul;
+     };
+     std::unordered_map<const ggml_tensor *, producer_info> producers;
+ 
+-    for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
++    for (int i = 0; i < cgraph->n_nodes; ++i) {
+         ggml_tensor * node = cgraph->nodes[i];
+-        ggml_tensor * mul  = cgraph->nodes[i + 1];
+-        if (node->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || (mul->src[0] != node && mul->src[1] != node)) {
+-            continue;
++        if (i + 1 < cgraph->n_nodes) {
++            ggml_tensor * mul = cgraph->nodes[i + 1];
++            if (node->op == GGML_OP_RMS_NORM && mul->op == GGML_OP_MUL && (mul->src[0] == node || mul->src[1] == node)) {
++                mul->extra = nullptr;
++                const int64_t ne0 = mul->ne[0];
++                if (enabled && (mul->type == GGML_TYPE_F32 || mul->type == GGML_TYPE_BF16) && ne0 % QK8_1 == 0 && ne0 <= 4*4096) {
++                    producers[mul] = { i, -1, 1, 0, true };
++                }
++            }
+         }
+-        // a link left from an earlier split of the same graph
+-        mul->extra = nullptr;
+-
+-        // only checks that do not depend on the batch size, the norm kernel checks the rest
+-        const int64_t ne0 = mul->ne[0];
+-        if (!enabled || (mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_BF16) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
+-            continue;
++        if (enabled && mmid_shared_enabled && node->op == GGML_OP_MUL_MAT) {
++            // Clear stale convert scratch from an earlier split, preserving non-scratch extra if any
++            if (node->extra != nullptr) {
++                ggml_tensor * prev = (ggml_tensor *) node->extra;
++                if (prev->op == GGML_OP_NONE && prev->type == GGML_TYPE_I8 && prev->extra == node) {
++                    node->extra = nullptr;
++                }
++            }
++            const int64_t ne0 = node->ne[0];
++            if (node->extra == nullptr && (node->type == GGML_TYPE_F32 || node->type == GGML_TYPE_BF16) && ne0 % QK8_1 == 0 && ne0 <= 4*4096) {
++                producers[node] = { i, -1, 2, 0, false };
++            }
+         }
+-        producers[mul] = { i, -1 };
+     }
+ 
+     if (producers.empty()) {
+@@ -2828,19 +2860,26 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
+             continue;
+         }
+         auto it = producers.find(ggml_cuda_convert_producer(src1));
+-        if (it != producers.end() && j > it->second.norm + 1 && it->first->ne[0] == src1->ne[0]) {
+-            it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
++        if (it != producers.end() && it->first->ne[0] == src1->ne[0]) {
++            const int min_j = it->second.is_norm_mul ? it->second.start + 1 : it->second.start;
++            if (j > min_j && (it->second.is_norm_mul || node->op == GGML_OP_MUL_MAT_ID)) {
++                if (!it->second.is_norm_mul && it->second.n_consumers == 0) {
++                    it->second.start = j; // alive from first MUL_MAT_ID consumer
++                }
++                it->second.n_consumers++;
++                it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
++            }
+         }
+     }
+ 
+     for (auto & [producer, info] : producers) {
+-        if (info.last < 0) {
++        if (info.last < 0 || info.n_consumers < info.min_consumers) {
+             continue;
+         }
+         // sized for the largest MMVQ batch, so the size does not depend on the batch size
+         const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
+         const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
+-        ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
++        ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.start], cgraph->nodes[info.last]);
+         const_cast<ggml_tensor *>(producer)->extra = scratch;
+         scratch->extra = const_cast<ggml_tensor *>(producer);
+     }
+diff --git a/ggml/src/ggml-cuda/fusion.cuh b/ggml/src/ggml-cuda/fusion.cuh
+index 5756178..afe9bf7 100644
+--- a/ggml/src/ggml-cuda/fusion.cuh
++++ b/ggml/src/ggml-cuda/fusion.cuh
+@@ -37,3 +37,4 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
+ 
+ // [TAG_CONVERT_SCRATCH] the rows of src1 as type, written by its producer in this evaluation, or nullptr
+ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);
++ggml_tensor * ggml_cuda_convert_writable(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1);
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 5c43269..04eb736 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1362,40 +1362,55 @@ static void mul_mat_vec_q_moe_launch(
+         const uint32_t ncols_dst, const uint32_t ids_stride,
+         const int warp_size, const int nchannels_dst, cudaStream_t stream) {
+ 
+-    constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
+-    const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
+-    const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
+-    const dim3 block_dims(warp_size, ncols_dst);
+-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+-
+     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+ 
+-    const auto launch = [&](auto kernel, auto * dst_d) {
+-        ggml_cuda_kernel_launch(kernel, launch_params,
+-            vx, vy, ids, fusion, dst_d, ncols_x, nchannels_y, nrows_x,
+-            stride_row_x, stride_col_y, stride_col_dst,
+-            stride_channel_x, stride_channel_y, stride_channel_dst,
+-            ncols_dst, ids_stride);
++    auto dispatch_rpb = [&](auto rpb_tag) {
++        constexpr int rows_per_block = decltype(rpb_tag)::value;
++        const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
++        const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
++        const dim3 block_dims(warp_size, ncols_dst);
++        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
++
++        const auto launch = [&](auto kernel, auto * dst_d) {
++            ggml_cuda_kernel_launch(kernel, launch_params,
++                vx, vy, ids, fusion, dst_d, ncols_x, nchannels_y, nrows_x,
++                stride_row_x, stride_col_y, stride_col_dst,
++                stride_channel_x, stride_channel_y, stride_channel_dst,
++                ncols_dst, ids_stride);
++        };
++
++        switch (type_dst) {
++            case GGML_TYPE_F32:
++                if (has_fusion) {
++                    launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_F32>, (float *) dst);
++                } else {
++                    launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_F32>, (float *) dst);
++                }
++                break;
++            case GGML_TYPE_BF16:
++                if (has_fusion) {
++                    launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
++                } else {
++                    launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
++                }
++                break;
++            default:
++                GGML_ABORT("fatal error");
++        }
+     };
+ 
+-    switch (type_dst) {
+-        case GGML_TYPE_F32:
+-            if (has_fusion) {
+-                launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_F32>, (float *) dst);
+-            } else {
+-                launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_F32>, (float *) dst);
+-            }
+-            break;
+-        case GGML_TYPE_BF16:
+-            if (has_fusion) {
+-                launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
+-            } else {
+-                launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
+-            }
+-            break;
+-        default:
+-            GGML_ABORT("fatal error");
++    static const int moe_rpb = []() {
++        const char * v = std::getenv("GGML_MOE_MMVQ_ROWS_PER_BLOCK");
++        int n = v ? std::atoi(v) : 2;
++        return (n == 1 || n == 2 || n == 4) ? n : 2;
++    }();
++    if (moe_rpb == 4 && (nrows_x % 4 == 0)) {
++        dispatch_rpb(std::integral_constant<int, 4>{});
++    } else if (moe_rpb == 1) {
++        dispatch_rpb(std::integral_constant<int, 1>{});
++    } else {
++        dispatch_rpb(std::integral_constant<int, 2>{});
+     }
+ }
+ 
+@@ -1887,12 +1902,19 @@ void ggml_cuda_mul_mat_vec_q(
+     const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
+     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+     if (src1_q8_1_d == nullptr) {
+-        src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+         const int64_t s11 = src1->nb[1] / ts_src1;
+         const int64_t s12 = src1->nb[2] / ts_src1;
+         const int64_t s13 = src1->nb[3] / ts_src1;
+-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+-        src1_q8_1_d = src1_q8_1.get();
++        ggml_tensor * scratch = ids ? ggml_cuda_convert_writable(ctx, src1) : nullptr;
++        if (scratch != nullptr) {
++            quantize_row_q8_1_cuda(src1->data, src1->type, scratch->data, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
++            ctx.convert_scratch_set(scratch, ggml_nrows(src1), GGML_TYPE_Q8_1);
++            src1_q8_1_d = scratch->data;
++        } else {
++            src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
++            quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
++            src1_q8_1_d = src1_q8_1.get();
++        }
+     }
+ 
+     const int64_t s01 = src0->nb[1] / ts_src0;
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index d72eee1..0eb492a 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -65,8 +65,10 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
+ 
+         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
+ 
++        const char * idx_f16_env = std::getenv("LLAMA_INDEXER_KV_F16");
++        const ggml_type type_k_idx = (idx_f16_env != nullptr && std::atoi(idx_f16_env) != 0) ? GGML_TYPE_F16 : type_k;
+         return new llama_kv_cache(
+-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
++            model, no_alloc, hparams_idx, type_k_idx, type_v, v_trans, offload, unified,
+             kv_size, n_seq_max, n_swa, swa_type,
+             nullptr, filter_idx, nullptr, nullptr, "idx_");
+     }()) {}
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 4da3166..302b5fe 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -2406,14 +2406,22 @@ struct llama_moe_cache::impl {
+             return 0;
+         }
+         const binding & b = *pb;
+-        const group & g = groups[layers[b.il].ig];
++        group & g = groups[layers[b.il].ig];
+         // the large ubatches overwrite the borrowed banks
+         if (is_borrowed(layers[b.il].ig)) {
+             return 0;
+         }
+-        // a graph that looks up this group on the device: the host does not know the cache
++        // Sync device-side cache map to host once before large-batch prefill so resident experts copy via GDDR6 D2D instead of PCIe H2D
++        static const bool prefill_sync = []() {
++            const char * v = std::getenv("LLAMA_MOE_CACHE_PREFILL_SYNC");
++            return v == nullptr || std::atoi(v) != 0;
++        }();
+         if (g.dev.dev_newer) {
+-            return 0;
++            if (prefill_sync) {
++                download(g);
++            } else {
++                return 0;
++            }
+         }
+ 
+         // large batches only read the cache, so the experts used in generation stay in it
+-- 
+2.53.0
+

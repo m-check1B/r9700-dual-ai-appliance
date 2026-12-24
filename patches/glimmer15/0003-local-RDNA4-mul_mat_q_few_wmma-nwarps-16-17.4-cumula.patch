@@ -1,0 +1,53 @@
+From 06818f280cd0346ad6777ba49435cf0763f85e8b Mon Sep 17 00:00:00 2001
+From: Matej Havlin <m-check1B@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 07:58:01 +0100
+Subject: [PATCH 3/4] local: RDNA4 mul_mat_q_few_wmma nwarps=16 (+17.4%
+ cumulative M=16 verify, 418/418 pass)
+
+---
+ ggml/src/ggml-cuda/mmq-few.cu | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index df5f7ca..15790dd 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -990,7 +990,8 @@ static constexpr __host__ __device__ bool mmq_few_wmma_supported(const ggml_type
+ }
+ 
+ // the reduction over the warps
+-static constexpr int MMQ_FEW_WMMA_NBYTES_SHARED = (MMQ_FEW_NWARPS - 1)*8*WARP_SIZE*sizeof(float);
++static constexpr int MMQ_FEW_WMMA_NWARPS        = 16;
++static constexpr int MMQ_FEW_WMMA_NBYTES_SHARED = (MMQ_FEW_WMMA_NWARPS - 1)*8*WARP_SIZE*sizeof(float);
+ 
+ #if defined(AMD_WMMA_AVAILABLE)
+ 
+@@ -1337,14 +1338,14 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, cons
+ 
+ // The warps split K in units of 256 values, a block has 16 src0 rows. half: at most 8 src1 columns.
+ template <ggml_type type, bool half>
+-__launch_bounds__(MMQ_FEW_NWARPS*WARP_SIZE, 1)
++__launch_bounds__(MMQ_FEW_WMMA_NWARPS*WARP_SIZE, 1)
+ static __global__ void mul_mat_q_few_wmma(
+         const char * x, const int4 * y_ptr, float * dst,
+         const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
+         const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
+         const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst) {
+ #if defined(AMD_WMMA_AVAILABLE)
+-    constexpr int nwarps    = MMQ_FEW_NWARPS;
++    constexpr int nwarps    = MMQ_FEW_WMMA_NWARPS;
+     constexpr int warp_size = WARP_SIZE;
+     constexpr int unit_size = mmq_few_unit_size(type);
+     static_assert(mmq_few_wmma_supported(type), "unsupported type");
+@@ -1494,7 +1495,7 @@ static void launch_mul_mat_q_few_wmma(const ggml_tensor * src0, const ggml_tenso
+     const int nunits = ne00 / QK_K;
+ 
+     const dim3 block_nums((ne01 + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS, ne12, ne13);
+-    const dim3 block_dims(WARP_SIZE, MMQ_FEW_NWARPS, 1);
++    const dim3 block_dims(WARP_SIZE, MMQ_FEW_WMMA_NWARPS, 1);
+     const ggml_cuda_kernel_launch_params params(block_nums, block_dims, MMQ_FEW_WMMA_NBYTES_SHARED, stream);
+     ggml_cuda_kernel_launch(mul_mat_q_few_wmma<type, half>, params,
+         (const char *) src0->data, src1_q, (float *) dst->data,
+-- 
+2.53.0
+

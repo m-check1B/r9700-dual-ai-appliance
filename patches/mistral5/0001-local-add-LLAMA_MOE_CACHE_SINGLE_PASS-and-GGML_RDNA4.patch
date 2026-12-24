@@ -1,0 +1,50 @@
+From b7e63c43d59d135c1065303305b0ad2f9e10d6e2 Mon Sep 17 00:00:00 2001
+From: Matej Havlin <m-check1B@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 11:07:45 +0100
+Subject: [PATCH 1/3] local: add LLAMA_MOE_CACHE_SINGLE_PASS and
+ GGML_RDNA4_Q6K_MIN_COLS A/B switches
+
+---
+ ggml/src/ggml-cuda/mmq-few.cu | 7 ++++++-
+ src/llama-moe-cache.cpp       | 4 +++-
+ 2 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 08f3219..af9cce5 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -1426,10 +1426,15 @@ static void launch_mul_mat_q_few_wmma_switch_ncols(const ggml_tensor * src0, con
+ // Below the min. MMVQ is faster, above the max. MMQ. Q8_0 would need more than 16 columns to beat MMQ.
+ static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
+     if (GGML_CUDA_CC_IS_RDNA4(cc)) { // tuned on the Radeon RX 9070 XT (gfx1201)
++        static const int rdna4_q6k_min_cols = []() {
++            const char * v = std::getenv("GGML_RDNA4_Q6K_MIN_COLS");
++            int n = v ? std::atoi(v) : 5;
++            return (n >= 2 && n <= 16) ? n : 5;
++        }();
+         switch (type) {
+             case GGML_TYPE_Q4_K:   return make_int2(3, 16);
+             case GGML_TYPE_Q5_K:   return make_int2(3, 16);
+-            case GGML_TYPE_Q6_K:   return make_int2(5, 16);
++            case GGML_TYPE_Q6_K:   return make_int2(rdna4_q6k_min_cols, 16);
+             case GGML_TYPE_IQ4_NL: return make_int2(6, 16);
+             default:               return make_int2(0,  0);
+         }
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index a6c46e5..4da3166 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -3035,7 +3035,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+         // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
+         // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
+         // and a LoRA adds its delta for all the selected experts
+-        const bool two_pass = !layer.biases && g.loras->empty();
++        static const bool single_pass_env = std::getenv("LLAMA_MOE_CACHE_SINGLE_PASS") != nullptr
++            && std::strcmp(std::getenv("LLAMA_MOE_CACHE_SINGLE_PASS"), "1") == 0;
++        const bool two_pass = !layer.biases && g.loras->empty() && !single_pass_env;
+ 
+         llama_moe_cache_lookup res;
+         res.il    = il;
+-- 
+2.53.0
+

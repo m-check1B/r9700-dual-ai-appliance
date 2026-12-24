@@ -1,0 +1,104 @@
+From ce959ba13e6c776b0bbceaa9629b5a762526b00f Mon Sep 17 00:00:00 2001
+From: Matej Havlin <m-check1B@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 14:30:14 +0100
+Subject: [PATCH 1/4] local: add env-gated LLAMA_CVEC_ORTHO orthogonal
+ control-vector projection
+
+---
+ src/llama-adapter.cpp | 58 +++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 56 insertions(+), 2 deletions(-)
+
+diff --git a/src/llama-adapter.cpp b/src/llama-adapter.cpp
+index 34651d6..3f7065f 100644
+--- a/src/llama-adapter.cpp
++++ b/src/llama-adapter.cpp
+@@ -7,6 +7,8 @@
+ #include <map>
+ #include <cassert>
+ #include <cerrno>
++#include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <sstream>
+ #include <stdexcept>
+@@ -21,10 +23,41 @@ ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
+     return tensors[il];
+ }
+ 
++static bool llama_cvec_ortho_enabled() {
++    static const bool enabled = []() {
++        const char * v = std::getenv("LLAMA_CVEC_ORTHO");
++        return v != nullptr && std::atoi(v) != 0;
++    }();
++    return enabled;
++}
++
++static float llama_cvec_ortho_scale() {
++    static const float scale = []() {
++        const char * v = std::getenv("LLAMA_CVEC_ORTHO_SCALE");
++        return v != nullptr ? std::strtof(v, nullptr) : 1.0f;
++    }();
++    return scale;
++}
++
+ ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const {
+     ggml_tensor * layer_dir = tensor_for(il);
+     if (layer_dir != nullptr) {
+-        cur = ggml_add(ctx, cur, layer_dir);
++        if (llama_cvec_ortho_enabled()) {
++            // Orthogonal direction projection: h <- h - scale * dot(h, v_hat) * v_hat
++            // Matches Strata --cvec (exact FP32 inner product & outer product, HIP-graph safe)
++            const float scale = llama_cvec_ortho_scale();
++            if (scale != 0.0f) {
++                ggml_tensor * dot  = ggml_mul_mat(ctx, layer_dir, cur);
++                ggml_tensor * vmat = ggml_reshape_2d(ctx, layer_dir, 1, layer_dir->ne[0]);
++                ggml_tensor * proj = ggml_mul_mat(ctx, vmat, dot);
++                if (scale != 1.0f) {
++                    proj = ggml_scale(ctx, proj, scale);
++                }
++                cur = ggml_sub(ctx, cur, proj);
++            }
++        } else {
++            cur = ggml_add(ctx, cur, layer_dir);
++        }
+     }
+ 
+     return cur;
+@@ -123,12 +156,33 @@ bool llama_adapter_cvec::apply(
+     layer_start = il_start;
+     layer_end   = il_end;
+ 
++    const bool ortho = llama_cvec_ortho_enabled();
++    std::vector<float> unit_buf;
++    if (ortho) {
++        unit_buf.resize(n_embd);
++        LLAMA_LOG_INFO("%s: orthogonal control-vector projection enabled (LLAMA_CVEC_ORTHO=1, scale=%.3f, layers=%d..%d)\n",
++                __func__, llama_cvec_ortho_scale(), layer_start, layer_end);
++    }
++
+     for (size_t il = 1; il < hparams.n_layer(); il++) {
+         assert(tensors[il] != nullptr);
+ 
+         const size_t off = n_embd * (il - 1); // buffer doesn't have data for layer 0, since it's never present
+         if (off + n_embd <= len) {
+-            ggml_backend_tensor_set(tensors[il], data + off, 0, n_embd * ggml_element_size(tensors[il]));
++            if (ortho) {
++                double sum_sq = 0.0;
++                for (int32_t j = 0; j < n_embd; ++j) {
++                    const double v = (double) data[off + j];
++                    sum_sq += v * v;
++                }
++                const float inv_norm = sum_sq > 0.0 ? (float) (1.0 / std::sqrt(sum_sq)) : 0.0f;
++                for (int32_t j = 0; j < n_embd; ++j) {
++                    unit_buf[j] = data[off + j] * inv_norm;
++                }
++                ggml_backend_tensor_set(tensors[il], unit_buf.data(), 0, n_embd * ggml_element_size(tensors[il]));
++            } else {
++                ggml_backend_tensor_set(tensors[il], data + off, 0, n_embd * ggml_element_size(tensors[il]));
++            }
+         }
+     }
+ 
+-- 
+2.53.0
+
